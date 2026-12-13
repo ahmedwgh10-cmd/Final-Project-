@@ -1,0 +1,246 @@
+-- Pharmacy Sales & Inventory Analytics — analytical SQL
+-- 21 queries on the exported Power BI tables: Fact_SalesInventory, Sales_Clean,
+-- Dim_Product, Dim_Branch, Dim_Supplier, Dim_Batch, Dim_Date, Fact_Transfers.
+-- Run on SQLite 3; T-SQL changes are listed at the end of the file.
+-- Order: data quality -> KPIs -> sales -> stock -> expiry -> suppliers -> advanced
+
+-- 00 · Setup (run once): the clean fact table used by the KPI comparison
+-- Dim_Branch."Short Branch Name" = "Branch Name" without the "MedPlus Pharmacy - " prefix.
+DROP VIEW IF EXISTS Sales_Clean;
+CREATE VIEW Sales_Clean AS
+SELECT * FROM Fact_SalesInventory
+WHERE "Sale ID" NOT LIKE 'SL_DUP%';
+
+
+-- 01 · Row counts for every table in the model
+SELECT 'Fact_SalesInventory' AS table_name, COUNT(*) AS rows FROM Fact_SalesInventory
+UNION ALL SELECT 'Fact_Transfers',       COUNT(*) FROM Fact_Transfers
+UNION ALL SELECT 'Dim_Product',          COUNT(*) FROM Dim_Product
+UNION ALL SELECT 'Dim_Branch',           COUNT(*) FROM Dim_Branch
+UNION ALL SELECT 'Dim_Supplier',         COUNT(*) FROM Dim_Supplier
+UNION ALL SELECT 'Dim_Batch',            COUNT(*) FROM Dim_Batch
+UNION ALL SELECT 'Dim_Date',             COUNT(*) FROM Dim_Date;
+
+-- 02 · Data quality: duplicated sales rows
+SELECT COUNT(*) AS total_rows,
+       COUNT(DISTINCT "Sale ID") AS distinct_sale_ids,
+       SUM(CASE WHEN "Sale ID" LIKE 'SL_DUP%' THEN 1 ELSE 0 END) AS dup_rows,
+       SUM(CASE WHEN "Sale ID" LIKE 'SL_DUP%' THEN "Total Revenue" ELSE 0 END) AS dup_revenue
+FROM Fact_SalesInventory;
+
+-- 03 · Data quality: every duplicate copies a real sale
+SELECT COUNT(*) AS dup_rows,
+       SUM(CASE WHEN EXISTS (
+             SELECT 1 FROM Fact_SalesInventory o
+             WHERE o."Sale Date"   = d."Sale Date"
+               AND o."Branch ID"   = d."Branch ID"
+               AND o."Product ID"  = d."Product ID"
+               AND o."Batch Number"= d."Batch Number"
+               AND o."Units Sold"  = d."Units Sold"
+               AND o."Sale ID" NOT LIKE 'SL_DUP%')
+           THEN 1 ELSE 0 END) AS copies_a_real_sale
+FROM Fact_SalesInventory d
+WHERE d."Sale ID" LIKE 'SL_DUP%';
+
+-- 04 · Data quality: orphan keys against the dimensions
+SELECT
+  (SELECT COUNT(*) FROM Fact_SalesInventory s
+     LEFT JOIN Dim_Product p ON p."Product ID" = s."Product ID"
+   WHERE p."Product ID" IS NULL)            AS orphan_products,
+  (SELECT COUNT(*) FROM Fact_SalesInventory s
+     LEFT JOIN Dim_Branch b ON b."Branch ID" = s."Branch ID"
+   WHERE b."Branch ID" IS NULL)             AS orphan_branches,
+  (SELECT COUNT(*) FROM Fact_SalesInventory s
+     LEFT JOIN Dim_Batch d ON d."Batch Number" = s."Batch Number"
+   WHERE d."Batch Number" IS NULL)          AS orphan_batches,
+  (SELECT COUNT(*) FROM Fact_SalesInventory s
+     LEFT JOIN Dim_Date dt ON dt."Date" = s."Sale Date"
+   WHERE dt."Date" IS NULL)                 AS orphan_dates;
+
+-- 05 · Data quality: revenue, cost and profit formulas
+SELECT
+  SUM(CASE WHEN ABS("Total Revenue" - "Units Sold" * "Selling Price") > 0.011 THEN 1 ELSE 0 END) AS revenue_mismatches,
+  SUM(CASE WHEN ABS("Total Cost" - "Units Sold" * "Cost Price") > 0.011 THEN 1 ELSE 0 END)       AS cost_mismatches,
+  SUM(CASE WHEN ABS(Profit - ("Total Revenue" - "Total Cost")) > 0.011 THEN 1 ELSE 0 END)        AS profit_mismatches,
+  SUM(CASE WHEN "Units Sold" <= 0 THEN 1 ELSE 0 END)                                             AS non_positive_units
+FROM Fact_SalesInventory;
+
+-- 06 · Core KPIs, raw vs clean
+SELECT 'Raw' AS dataset, COUNT(*) AS transactions, SUM("Units Sold") AS units,
+       ROUND(SUM("Total Revenue"),2) AS revenue, ROUND(SUM(Profit),2) AS profit,
+       ROUND(100.0*SUM(Profit)/SUM("Total Revenue"),2) AS margin_pct
+FROM Fact_SalesInventory
+UNION ALL
+SELECT 'Clean', COUNT(*), SUM("Units Sold"),
+       ROUND(SUM("Total Revenue"),2), ROUND(SUM(Profit),2),
+       ROUND(100.0*SUM(Profit)/SUM("Total Revenue"),2)
+FROM Sales_Clean;
+
+-- 07 · Monthly revenue with month-over-month growth
+WITH m AS (
+  SELECT substr("Sale Date",1,7) AS month,
+         ROUND(SUM("Total Revenue"),2) AS revenue,
+         ROUND(SUM(Profit),2) AS profit
+  FROM Fact_SalesInventory GROUP BY 1)
+SELECT month, revenue, profit,
+       ROUND(100.0*(revenue - LAG(revenue) OVER (ORDER BY month))
+             / LAG(revenue) OVER (ORDER BY month),1) AS mom_growth_pct
+FROM m ORDER BY month;
+
+-- 08 · Revenue and profit by year with year-over-year growth
+WITH y AS (
+  SELECT substr("Sale Date",1,4) AS yr,
+         SUM("Total Revenue") AS revenue, SUM(Profit) AS profit
+  FROM Fact_SalesInventory GROUP BY 1)
+SELECT yr, ROUND(revenue,0) AS revenue, ROUND(profit,0) AS profit,
+       ROUND(100.0*(revenue - LAG(revenue) OVER (ORDER BY yr))
+             / LAG(revenue) OVER (ORDER BY yr),1) AS yoy_growth_pct
+FROM y ORDER BY yr;
+
+-- 09 · Revenue and profit by category with contribution %
+SELECT p.Category,
+       SUM(s."Units Sold") AS units,
+       ROUND(SUM(s."Total Revenue"),0) AS revenue,
+       ROUND(SUM(s.Profit),0) AS profit,
+       ROUND(100.0*SUM(s.Profit)/SUM(s."Total Revenue"),1) AS margin_pct,
+       ROUND(100.0*SUM(s."Total Revenue")/SUM(SUM(s."Total Revenue")) OVER (),1) AS revenue_share_pct
+FROM Fact_SalesInventory s
+JOIN Dim_Product p ON p."Product ID" = s."Product ID"
+GROUP BY p.Category ORDER BY revenue DESC;
+
+-- 10 · Top 10 products by revenue
+SELECT p."Product Name" AS product, p.Category,
+       SUM(s."Units Sold") AS units,
+       ROUND(SUM(s."Total Revenue"),0) AS revenue,
+       ROUND(SUM(s.Profit),0) AS profit,
+       ROUND(100.0*SUM(s.Profit)/SUM(s."Total Revenue"),1) AS margin_pct
+FROM Fact_SalesInventory s
+JOIN Dim_Product p ON p."Product ID" = s."Product ID"
+GROUP BY p."Product ID" ORDER BY revenue DESC LIMIT 10;
+
+-- 11 · Branch performance ranking
+SELECT RANK() OVER (ORDER BY SUM(s."Total Revenue") DESC) AS rnk,
+       b."Short Branch Name" AS branch, b."Branch Size" AS size,
+       ROUND(SUM(s."Total Revenue"),0) AS revenue,
+       ROUND(SUM(s."Total Cost"),0) AS cost,
+       ROUND(100.0*SUM(s.Profit)/SUM(s."Total Revenue"),1) AS margin_pct,
+       ROUND(100.0*SUM(s."Total Revenue")/SUM(SUM(s."Total Revenue")) OVER (),1) AS share_pct
+FROM Fact_SalesInventory s
+JOIN Dim_Branch b ON b."Branch ID" = s."Branch ID"
+GROUP BY b."Branch ID" ORDER BY rnk;
+
+-- 12 · Stock status by branch
+SELECT b."Short Branch Name" AS branch,
+       SUM(CASE WHEN s."Stock Status" = 'Normal'       THEN 1 ELSE 0 END) AS normal,
+       SUM(CASE WHEN s."Stock Status" = 'Low Stock'    THEN 1 ELSE 0 END) AS low,
+       SUM(CASE WHEN s."Stock Status" = 'Out of Stock' THEN 1 ELSE 0 END) AS out_of_stock,
+       SUM(CASE WHEN s."Stock Status" = 'Overstock'    THEN 1 ELSE 0 END) AS overstock,
+       ROUND(100.0*SUM(CASE WHEN s."Stock Status" = 'Out of Stock' THEN 1 ELSE 0 END)/COUNT(*),1) AS out_pct
+FROM Fact_SalesInventory s
+JOIN Dim_Branch b ON b."Branch ID" = s."Branch ID"
+GROUP BY b."Branch ID" ORDER BY out_pct DESC;
+
+-- 13 · Stock status across the chain
+SELECT "Stock Status",
+       COUNT(*) AS transactions,
+       ROUND(100.0*COUNT(*)/SUM(COUNT(*)) OVER (),1) AS pct,
+       ROUND(SUM("Stock Quantity"),0) AS stock_units
+FROM Fact_SalesInventory
+GROUP BY "Stock Status" ORDER BY transactions DESC;
+
+-- 14 · Expiry status and the value of stock at risk
+SELECT "Expiry Status",
+       COUNT(*) AS transactions,
+       ROUND(100.0*COUNT(*)/SUM(COUNT(*)) OVER (),1) AS pct,
+       ROUND(AVG("Days to Expiry"),0) AS avg_days_to_expiry,
+       ROUND(SUM("Stock Quantity" * "Cost Price"),0) AS stock_cost_value
+FROM Fact_SalesInventory
+GROUP BY "Expiry Status" ORDER BY transactions DESC;
+
+-- 15 · Expired and near-expiry records and batches
+SELECT
+  SUM(CASE WHEN "Days to Expiry" < 0 THEN 1 ELSE 0 END)                    AS expired_records,
+  SUM(CASE WHEN "Days to Expiry" BETWEEN 0 AND 7 THEN 1 ELSE 0 END)        AS critical_7d,
+  SUM(CASE WHEN "Days to Expiry" BETWEEN 8 AND 30 THEN 1 ELSE 0 END)       AS watch_30d,
+  (SELECT COUNT(*) FROM Dim_Batch
+    WHERE "Expiration Date" < (SELECT MAX("Sale Date") FROM Fact_SalesInventory)) AS expired_batches
+FROM Fact_SalesInventory;
+
+-- 16 · Supplier coverage and lead time
+SELECT su."Supplier ID", su."Supplier Name",
+       COUNT(DISTINCT s."Product ID") AS products,
+       ROUND(AVG(s."Lead Time Days (Restock)"),1) AS avg_lead_days,
+       ROUND(SUM(s."Total Revenue"),0) AS revenue
+FROM Fact_SalesInventory s
+JOIN Dim_Supplier su ON su."Supplier ID" = s."Supplier ID (Restock)"
+GROUP BY su."Supplier ID" ORDER BY revenue DESC;
+
+-- 17 · Restock events and quantity per supplier
+SELECT "Supplier Name (Restock)" AS supplier,
+       COUNT(*) AS restock_events,
+       SUM("Last Restock Quantity") AS total_qty,
+       ROUND(AVG("Lead Time Days (Restock)"),1) AS avg_lead_days
+FROM Fact_SalesInventory
+WHERE "Last Restock Date" IS NOT NULL
+  AND "Supplier Name (Restock)" <> ''
+GROUP BY 1 ORDER BY restock_events DESC;
+
+-- 18 · Advanced: top 3 products per category
+WITH ranked AS (
+  SELECT p.Category, p."Product Name" AS product,
+         ROUND(SUM(s."Total Revenue"),0) AS revenue,
+         ROW_NUMBER() OVER (PARTITION BY p.Category
+                            ORDER BY SUM(s."Total Revenue") DESC) AS rn
+  FROM Fact_SalesInventory s
+  JOIN Dim_Product p ON p."Product ID" = s."Product ID"
+  GROUP BY p."Product ID")
+SELECT Category, product, revenue, rn
+FROM ranked WHERE rn <= 3 ORDER BY Category, rn;
+
+-- 19 · Running revenue total per year
+WITH d AS (
+  SELECT substr("Sale Date",1,4) AS yr, substr("Sale Date",1,7) AS month,
+         SUM("Total Revenue") AS rev
+  FROM Fact_SalesInventory GROUP BY 1,2)
+SELECT yr, month, ROUND(rev,0) AS revenue,
+       ROUND(SUM(rev) OVER (PARTITION BY yr ORDER BY month),0) AS running_total
+FROM d ORDER BY month LIMIT 12;
+
+-- 20 · High margin but slow products (CTE)
+WITH prod AS (
+  SELECT p."Product Name" AS product, p.Category,
+         SUM(s."Units Sold") AS units,
+         100.0*SUM(s.Profit)/SUM(s."Total Revenue") AS margin_pct
+  FROM Fact_SalesInventory s
+  JOIN Dim_Product p ON p."Product ID" = s."Product ID"
+  GROUP BY p."Product ID")
+SELECT product, Category, units, ROUND(margin_pct,1) AS margin_pct
+FROM prod
+WHERE margin_pct > (SELECT AVG(margin_pct) FROM prod)
+  AND units < (SELECT AVG(units) FROM prod)
+ORDER BY margin_pct DESC LIMIT 10;
+
+-- 21 · Advanced: ABC classification of products by revenue
+WITH rev AS (
+  SELECT p."Product Name" AS product,
+         SUM(s."Total Revenue") AS revenue
+  FROM Fact_SalesInventory s
+  JOIN Dim_Product p ON p."Product ID" = s."Product ID"
+  GROUP BY p."Product ID"),
+cum AS (
+  SELECT product, revenue,
+         SUM(revenue) OVER (ORDER BY revenue DESC) AS running,
+         (SELECT SUM(revenue) FROM rev) AS total
+  FROM rev)
+SELECT product, ROUND(revenue,0) AS revenue,
+       ROUND(100.0*running/total,1) AS cumulative_pct,
+       CASE WHEN running <= 0.80*total THEN 'A'
+            WHEN running <= 0.95*total THEN 'B'
+            ELSE 'C' END AS abc_class
+FROM cum ORDER BY revenue DESC LIMIT 20;
+
+
+-- T-SQL changes for SQL Server:
+--   LIMIT n            -> SELECT TOP (n) ... (or OFFSET n ROWS FETCH NEXT m ROWS ONLY)
+--   substr(x,1,7)      -> LEFT(x,7) on a DATE column
+--   table names        -> dbo.Fact_SalesInventory, dbo.Dim_Product, ...
